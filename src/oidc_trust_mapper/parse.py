@@ -12,6 +12,7 @@ import re
 from pathlib import Path
 from urllib.parse import unquote_plus
 
+from oidc_trust_mapper import _safe_json as safe_json
 from oidc_trust_mapper.model import InputInfo, RoleTrust, WorkflowUse
 
 GITHUB_ISSUER_FRAGMENT = "token.actions.githubusercontent.com"
@@ -79,7 +80,7 @@ def _decode_policy_document(raw: object, source: str, name: str) -> dict | None:
         text = raw.strip()
         for candidate in (text, unquote_plus(text)):
             try:
-                decoded = json.loads(candidate)
+                decoded = safe_json.loads(candidate)
             except (json.JSONDecodeError, ValueError):
                 continue
             if isinstance(decoded, dict):
@@ -933,7 +934,7 @@ def _finish_use(
 
 def _parse_json_file(path: Path, result: ParseResult) -> str:
     try:
-        data = json.loads(path.read_text(encoding="utf-8", errors="replace"))
+        data = safe_json.loads(path.read_text(encoding="utf-8", errors="replace"))
     except (json.JSONDecodeError, ValueError, OSError, RecursionError) as exc:
         result.malformed.append(f"{path}: not valid JSON ({exc})")
         return "JSON (unparseable)"
