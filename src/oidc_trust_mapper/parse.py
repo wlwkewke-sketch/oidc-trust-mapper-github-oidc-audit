@@ -473,11 +473,23 @@ def _gcp_provider(obj: dict, source: str, result: ParseResult) -> None:
         role.evidence.append(f"attributeCondition = {condition.strip()[:300]}")
     for key, value in mapping.items():
         role.evidence.append(f"attributeMapping {key} = {value}")
-    role.subjects.extend(_cel_string_values(condition, _SUBJECT_REF, allow_prefix=True))
-    role.repository_conditions.extend(_cel_string_values(condition, _REPOSITORY_REF))
-    role.owner_conditions.extend(_cel_string_values(condition, _OWNER_REF))
-    role.repository_id_conditions.extend(_cel_string_values(condition, _REPOSITORY_ID_REF))
-    role.owner_id_conditions.extend(_cel_string_values(condition, _OWNER_ID_REF))
+    # Drop negated parenthesised groups before extracting positive pins:
+    # !(assertion.sub == '...') excludes that subject, it does not pin to it.
+    # The same cleaning is used for top-level || branches below. A group
+    # may itself contain a call such as startsWith(...), so allow one
+    # level of nested parentheses; removing a negated group can only make
+    # the condition read as less restrictive, never more pinned.
+    negated_group = re.compile(r"!\s*\((?:[^()]|\([^()]*\))*\)")
+    positive_condition = negated_group.sub("", condition)
+    role.subjects.extend(
+        _cel_string_values(positive_condition, _SUBJECT_REF, allow_prefix=True)
+    )
+    role.repository_conditions.extend(_cel_string_values(positive_condition, _REPOSITORY_REF))
+    role.owner_conditions.extend(_cel_string_values(positive_condition, _OWNER_REF))
+    role.repository_id_conditions.extend(
+        _cel_string_values(positive_condition, _REPOSITORY_ID_REF)
+    )
+    role.owner_id_conditions.extend(_cel_string_values(positive_condition, _OWNER_ID_REF))
     # A single disjunct is one ANDed condition set: an exact repository or
     # owner check (by name or immutable id) narrows a wider subject the
     # same way an AWS same-statement condition does. With top-level ||
@@ -505,7 +517,7 @@ def _gcp_provider(obj: dict, source: str, result: ParseResult) -> None:
         for disjunct in disjuncts:
             # Drop negated parenthesised groups so their == values are not
             # read as positive pins for this branch.
-            cleaned = re.sub(r"!\s*\([^()]*\)", "", disjunct)
+            cleaned = negated_group.sub("", disjunct)
             if _cel_string_values(cleaned, _SUBJECT_REF, allow_prefix=True):
                 continue
             branch_repos = [
@@ -563,12 +575,27 @@ def _gcp_provider(obj: dict, source: str, result: ParseResult) -> None:
             )
     if condition.strip() and not role.subjects:
         negated = re.search(rf"{_SUBJECT_REF}\s*!=", condition)
-        mentions = re.search(rf"{_SUBJECT_REF}\b", condition)
-        if mentions and not negated:
+        mentions = re.search(rf"{_SUBJECT_REF}\b", positive_condition)
+        # A repository/owner startsWith restricts the trust in a form the
+        # extractor does not decode. The README limits promise manual
+        # review (UNKNOWN-SUBJECT) for such CEL, not MISSING-SUB.
+        narrowing_ref = (
+            rf"(?:{_REPOSITORY_ID_REF}|{_OWNER_ID_REF}"
+            rf"|{_REPOSITORY_REF}|{_OWNER_REF})"
+        )
+        starts_with_restriction = re.search(
+            rf"(?:{narrowing_ref}\s*\.\s*startsWith\s*\("
+            rf"|startsWith\s*\(\s*{narrowing_ref}\s*,)",
+            positive_condition,
+        )
+        if (mentions and not negated) or starts_with_restriction:
             role.unparsed_subject_condition = True
             role.other_conditions.append(
                 "attributeCondition references the subject in a form this tool "
                 "does not decode (manual review)"
+                if mentions
+                else "attributeCondition restricts by repository or owner in a "
+                "form this tool does not decode (manual review)"
             )
     reasons = _privileged_from_name(" ".join([name, display, resource]))
     role.privileged = bool(reasons)
@@ -934,7 +961,12 @@ def _finish_use(
 
 def _parse_json_file(path: Path, result: ParseResult) -> str:
     try:
-        data = safe_json.loads(path.read_text(encoding="utf-8", errors="replace"))
+        raw = path.read_bytes()
+        # PowerShell 5.1 writes UTF-16LE; utf-8-sig also drops a UTF-8 BOM.
+        encoding = (
+            "utf-16" if raw[:2] in (b"\xff\xfe", b"\xfe\xff") else "utf-8-sig"
+        )
+        data = safe_json.loads(raw.decode(encoding, errors="replace"))
     except (json.JSONDecodeError, ValueError, OSError, RecursionError) as exc:
         result.malformed.append(f"{path}: not valid JSON ({exc})")
         return "JSON (unparseable)"
@@ -993,7 +1025,11 @@ def parse_path(path: Path) -> ParseResult:
         # Sniff the first non-space character (read only a prefix, not the whole file).
         try:
             with path.open("rb") as handle:
-                head = handle.read(1024).decode("utf-8", errors="replace").lstrip()[:1]
+                prefix = handle.read(1024)
+            if prefix[:2] in (b"\xff\xfe", b"\xfe\xff"):
+                head = "{"
+            else:
+                head = prefix.decode("utf-8-sig", errors="replace").lstrip()[:1]
         except OSError as exc:
             result.malformed.append(f"{path}: cannot read ({exc})")
             head = ""

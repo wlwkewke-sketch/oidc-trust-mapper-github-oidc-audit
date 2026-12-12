@@ -154,3 +154,89 @@ def test_azure_credential_list_and_non_github_issuer(tmp_path):
     report = run(tmp_path, payload)
     assert len(report.roles) == 1
     assert report.findings == []
+
+
+def test_gcp_negated_parenthesised_sub_is_not_pinned(tmp_path):
+    condition = "!(assertion.sub == 'repo:acme-example/web:environment:prod')"
+    report = run(tmp_path, gcp(condition=condition))
+    assert ("MISSING-SUB", "CRITICAL") in codes(report)
+    assert report.roles[0].scope_kind == "any"
+
+
+def test_gcp_pinned_sub_with_negated_other_sub_stays_pinned(tmp_path):
+    condition = (
+        "assertion.sub == 'repo:acme-example/web:environment:prod' && "
+        "!(assertion.sub == 'repo:evil/bad:ref:refs/heads/main')"
+    )
+    report = run(tmp_path, gcp(condition=condition))
+    assert report.roles[0].scope_kind == "pinned"
+    assert codes(report) == [("NAME-BASED-TRUST", "LOW")]
+
+
+def test_gcp_repo_owner_startswith_is_unknown_not_missing(tmp_path):
+    for condition in (
+        "assertion.repository_owner.startsWith('acme-example')",
+        "assertion.repository.startsWith('acme-example/web')",
+        "startsWith(assertion.repository, 'acme-example/web')",
+        "startsWith(assertion.repository_owner_id, '12345')",
+    ):
+        report = run(tmp_path, gcp(condition=condition))
+        assert ("UNKNOWN-SUBJECT", "LOW") in codes(report), condition
+        assert ("MISSING-SUB", "CRITICAL") not in codes(report), condition
+        assert report.roles[0].scope_kind == "unknown", condition
+
+
+def test_gcp_negated_repo_startswith_is_not_unknown(tmp_path):
+    # The negated group contains a call, so a removal pattern that cannot
+    # cross parentheses leaves it behind and the repository startsWith is
+    # then read as a positive restriction (UNKNOWN-SUBJECT LOW).
+    condition = "!(assertion.repository.startsWith('acme-example/web'))"
+    report = run(tmp_path, gcp(condition=condition))
+    assert ("MISSING-SUB", "CRITICAL") in codes(report)
+    assert ("UNKNOWN-SUBJECT", "LOW") not in codes(report)
+    assert report.roles[0].scope_kind == "any"
+
+
+def test_gcp_nested_negated_sub_is_not_pinned(tmp_path):
+    condition = "!((assertion.sub == 'repo:acme-example/web:environment:prod'))"
+    report = run(tmp_path, gcp(condition=condition))
+    assert ("MISSING-SUB", "CRITICAL") in codes(report)
+    assert report.roles[0].scope_kind == "any"
+
+
+def test_gcp_negated_startswith_branch_stays_widest(tmp_path):
+    condition = (
+        "assertion.sub == 'repo:acme-example/web:environment:prod' || "
+        "!(assertion.sub.startsWith('repo:'))"
+    )
+    report = run(tmp_path, gcp(condition=condition))
+    assert ("ANY-REPO", "CRITICAL") in codes(report)
+    assert report.roles[0].scope_kind == "any"
+
+
+def test_gcp_repo_owner_startswith_wording_names_repository(tmp_path):
+    condition = "assertion.repository_owner.startsWith('acme-example')"
+    report = run(tmp_path, gcp(condition=condition))
+    unknown = [f for f in report.findings if f.code == "UNKNOWN-SUBJECT"]
+    assert len(unknown) == 1
+    assert "repository or owner" in unknown[0].what
+    assert "repository or owner condition" in report.roles[0].who_can_match
+
+
+def test_json_bom_encodings_are_parsed(tmp_path):
+    payload = azure(subject="repo:acme-example@123456/web@456789:environment:prod")
+    text = json.dumps(payload)
+    variants = [
+        ("in.json", b"\xef\xbb\xbf" + text.encode("utf-8")),
+        ("utf16le.json", b"\xff\xfe" + text.encode("utf-16le")),
+        ("utf16be.json", b"\xfe\xff" + text.encode("utf-16be")),
+        ("no-suffix", b"\xff\xfe" + text.encode("utf-16le")),
+        ("no-suffix-utf8", b"\xef\xbb\xbf" + text.encode("utf-8")),
+    ]
+    for name, data in variants:
+        path = tmp_path / name
+        path.write_bytes(data)
+        parsed = parse_path(path)
+        report = analyze(parsed.roles, parsed.workflows, parsed.malformed, parsed.inputs, 0)
+        assert len(report.roles) == 1, name
+        assert report.findings == [], name

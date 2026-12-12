@@ -158,6 +158,19 @@ def test_missing_id_token_and_unverified_role(tmp_path):
     assert ("WORKFLOW-ROLE-UNVERIFIED", "INFO") in codes  # no trusts supplied
 
 
+def test_write_all_permissions_satisfy_id_token(tmp_path):
+    wf_dir = tmp_path / "workflows"
+    wf_dir.mkdir()
+    text = AZURE_USE.replace(
+        "    steps:", "    permissions: write-all\n    steps:")
+    (wf_dir / "azure.yml").write_text(text, encoding="utf-8")
+    parsed_wf = parse_path(wf_dir)
+    assert parsed_wf.workflows and parsed_wf.workflows[0].write_all is True
+    report = analyze([], parsed_wf.workflows, [], [], parsed_wf.workflow_files)
+    codes = [(f.code, f.severity) for f in report.findings]
+    assert ("WORKFLOW-IDTOKEN-MISSING", "MEDIUM") not in codes
+
+
 def test_expression_role_reference_is_info_not_low(tmp_path):
     wf_dir = tmp_path / "workflows"
     wf_dir.mkdir()

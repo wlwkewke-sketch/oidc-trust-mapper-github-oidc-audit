@@ -550,6 +550,11 @@ def _who_can_match(scope: str, infos: list[SubjectInfo], role: RoleTrust) -> str
                 f"{role.owner_id_conditions[0]}, on any ref, environment or "
                 "pull_request job"
             )
+        if any("restricts by repository or owner" in c for c in role.other_conditions):
+            return (
+                "Unknown from the export: a repository or owner condition "
+                "this tool cannot decode (manual review)"
+            )
         return "Unknown from the export: no subject constraint was found (manual review)"
     repo_pin = _exact_repository_pin(role)
     if repo_pin and scope in {"repo", "pinned", "pull_request"}:
@@ -872,15 +877,31 @@ def _role_findings(
             and not role.repository_id_conditions
             and not role.owner_id_conditions
         ):
+            repo_owner_restriction = any(
+                "restricts by repository or owner" in c
+                for c in role.other_conditions
+            )
             add(
                 "UNKNOWN-SUBJECT",
                 "LOW",
                 [],
-                f"{role.name} limits the subject in a form this tool cannot decode.",
-                "The condition references the subject but not in an "
-                "equality, in-list or startsWith form that can be checked "
-                "statically, so the pin cannot be confirmed or cleared "
-                "from the export alone.",
+                (
+                    f"{role.name} limits by repository or owner in a form "
+                    "this tool cannot decode."
+                    if repo_owner_restriction
+                    else f"{role.name} limits the subject in a form this tool cannot decode."
+                ),
+                (
+                    "The condition restricts by repository or owner but not "
+                    "in an equality or in-list form that can be read as a "
+                    "subject constraint, so the pin cannot be confirmed or "
+                    "cleared from the export alone."
+                    if repo_owner_restriction
+                    else "The condition references the subject but not in an "
+                    "equality, in-list or startsWith form that can be checked "
+                    "statically, so the pin cannot be confirmed or cleared "
+                    "from the export alone."
+                ),
                 "Review the attributeCondition shown in the evidence by "
                 f"hand, or rewrite it as a pinned equality ({sub}).",
             )
@@ -1481,7 +1502,10 @@ def analyze(
     for use in workflows:
         by_file.setdefault(use.path, []).append(use)
     for path, uses in sorted(by_file.items()):
-        missing_id_token = [u for u in uses if not u.id_token_write]
+        # permissions: write-all grants id-token: write like every scope.
+        missing_id_token = [
+            u for u in uses if not u.id_token_write and not u.write_all
+        ]
         if missing_id_token:
             findings.append(
                 Finding(
